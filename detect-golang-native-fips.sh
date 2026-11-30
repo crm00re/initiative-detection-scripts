@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # detect-golang-native-fips.sh
-# Initiative Engine detection script for OCPSTRAT-3842
-# "Build OCP 5.1 with golang-native FIPS crypto"
+# Initiative Engine detection script for OCPSTRAT-4098
+# "Build OCP 5.2 layered products with golang-native FIPS crypto"
 #
 # Type: image  (operates on a container image reference)
 #
@@ -10,15 +10,14 @@
 # still link OpenSSL?
 #
 # WHY AN IMAGE SCAN
-#   FIPS mode is chosen at build time by the ART shim
-#   (openshift-eng/art-tools, doozer/doozlerib/golang_builder_FIPS_wrapper.sh):
-#     golang >= 1.27                          -> native
-#     golang == 1.26 && __doozer_group >= 5.1 -> native (GOFIPS140=v1.26.0)
-#     otherwise                               -> GOFIPS140=off, OpenSSL backend
-#   Neither the consuming repository nor its .ci-operator.yaml decides this -
-#   the builder comes from ocp-build-data - so the only authoritative evidence
-#   is the shipped binary. Grepping a repo for GOEXPERIMENT/GOFIPS cannot
-#   answer the question, and a build root tag alone cannot either.
+#   For OCP 5.2 layered products, the build pipeline that controls FIPS mode
+#   varies: ART-managed components use the Doozer group and golang builder
+#   shim; Konflux-built components set Go toolchain and build flags in their
+#   Dockerfile or build configuration; other pipelines have their own
+#   mechanism.  Regardless of which pipeline built the image, the only
+#   authoritative evidence of FIPS mode is the shipped binary itself.
+#   Grepping a repo for GOEXPERIMENT/GOFIPS cannot reliably answer the
+#   question across all these build systems.
 #
 # HOW IT DECIDES
 #   Pull the image with skopeo, unpack the layers, and find Go binaries by the
@@ -209,6 +208,7 @@ debug "Found ${GO_COUNT} Go binary/binaries in ${IMAGE_REF}."
 NATIVE=0
 OPENSSL=0
 UNQUALIFIED=0
+NEEDS_BUMP=0
 DETAIL=""
 
 while IFS= read -r rel; do
@@ -234,37 +234,58 @@ while IFS= read -r rel; do
     OPENSSL=$((OPENSSL + 1))
     add_hit "${rel} (${go_ver}, openssl backend)" \
       "This binary was built against the OpenSSL-backed FIPS path (GOEXPERIMENT=strictfipsruntime or boringcrypto) rather than the native golang module. libopenssl is a runtime dependency of this image as a result." \
-      "The toolchain and payload build group are controlled centrally by ART (ocp-build-data and the Doozer group), not by this repository. Confirm the component's OCP 5.1 build runs with golang 1.26+ on the openshift-5.1 group, then rebuild; change the repository only if it forces the OpenSSL path itself."
+      "Build with Go >= 1.26.10 using GOFIPS140=v1.26.0 and GODEBUG=fips140=auto.  Remove any CGO_ENABLED=1 / strictfipsruntime / boringcrypto opt-in.  If this component is ART-managed, raise a request to the build group maintainer; if it is Konflux-built or uses its own pipeline, update the Dockerfile or build config directly.  Ensure the go.mod 'go' directive is >= 1.26."
   elif grep -aqs -- '-tags=fips140v1.26' "${bin}" 2>/dev/null ||
        grep -aqs -- 'GOFIPS140=v1.26' "${bin}" 2>/dev/null; then
     state="native"
     NATIVE=$((NATIVE + 1))
+    # Go version floor: >= 1.26.10 is required for CNSA 2.0 compliance.
+    if [[ "${go_ver}" =~ ^go([0-9]+)\.([0-9]+)(\.([0-9]+))?$ ]]; then
+      _go_major="${BASH_REMATCH[1]}"
+      _go_minor="${BASH_REMATCH[2]}"
+      _go_patch="${BASH_REMATCH[4]:-0}"
+      if [ "${_go_major}" -eq 1 ] && [ "${_go_minor}" -eq 26 ] && [ "${_go_patch}" -lt 10 ]; then
+        state="native-needs-bump"
+        NATIVE=$((NATIVE - 1))
+        NEEDS_BUMP=$((NEEDS_BUMP + 1))
+        add_hit "${rel} (${go_ver}, native but below go1.26.10)" \
+          "This binary uses the native golang FIPS module but was built with ${go_ver}; Go >= 1.26.10 is required for CNSA 2.0 compliance and known FIPS fixes." \
+          "Build with Go >= 1.26.10 using GOFIPS140=v1.26.0 and GODEBUG=fips140=auto.  Ensure the go.mod 'go' directive is >= 1.26."
+      fi
+    fi
   else
     state="unqualified"
     UNQUALIFIED=$((UNQUALIFIED + 1))
     add_hit "${rel} (${go_ver}, no FIPS marker)" \
       "This binary carries neither the native module marker (fips140v1.26) nor the OpenSSL marker (strictfipsruntime), so it was built without any FIPS configuration. It will not satisfy the FIPS requirement in either mode." \
-      "Build this component with GOFIPS140=v1.26.0 on golang 1.26+ (openshift-5.1 build group), or explain why this binary does not need FIPS."
+      "Build with Go >= 1.26.10 using GOFIPS140=v1.26.0 and GODEBUG=fips140=auto.  If this component is ART-managed, raise a request to the build group maintainer; if it is Konflux-built or uses its own pipeline, update the Dockerfile or build config directly.  Ensure the go.mod 'go' directive is >= 1.26."
   fi
   DETAIL="${DETAIL}
   ${rel}: ${state}, ${go_ver}"
 done <<< "${GO_BINARIES}"
 
-debug "native=${NATIVE} openssl=${OPENSSL} unqualified=${UNQUALIFIED}"
+debug "native=${NATIVE} openssl=${OPENSSL} unqualified=${UNQUALIFIED} needs_bump=${NEEDS_BUMP}"
 
-SPEC="Every Go binary this image ships must be built with the golang-native FIPS module (golang 1.26+ on an openshift-5.1+ Doozer group, or golang 1.27+, with GOFIPS140=v1.26.0 rather than an OpenSSL-backed build). This evidence comes from the shipped image, not from the repository: the builder image is chosen in ocp-build-data and the FIPS mode is switched on by the ART build shim from the Doozer group, so editing Dockerfiles or .ci-operator.yaml will not change it. Establish whether this component's OCP 5.1 build already runs on the openshift-5.1 group before changing anything, and do not edit generated Dockerfiles marked DO NOT EDIT."
+SPEC="Every Go binary this image ships must be built with the golang-native FIPS module (Go >= 1.26.10, with GOFIPS140=v1.26.0 and GODEBUG=fips140=auto, rather than an OpenSSL-backed build using CGO_ENABLED=1 / strictfipsruntime).  For layered products the build pipeline varies: ART-managed components change via ocp-build-data; Konflux-built components update their Dockerfile or build configuration directly; other pipelines update their Go toolchain and build flags accordingly.  This evidence comes from the shipped binary, not the source repository: investigate how the Go toolchain is set before making changes, and do not edit generated Dockerfiles marked DO NOT EDIT.  Remove any explicit opt-in to the OpenSSL FIPS path (GOEXPERIMENT=strictfipsruntime or boringcrypto build tags) and ensure the Go module directive is >= 1.26 so GODEBUG defaults do not regress CNSA 2.0 key-exchange groups.  If this component does not require FIPS compliance for its Go binaries, document the rationale and close the tracker."
 
 # ── 5. verdict ──────────────────────────────────────────────────────────────
 if [ "${NATIVE}" -eq "${GO_COUNT}" ]; then
   pass "All ${GO_COUNT} Go binary/binaries in ${IMAGE_REF} were built with the native golang FIPS module (fips140v1.26).${DETAIL}"
 fi
 
-if [ "${OPENSSL}" -gt 0 ] && [ "${UNQUALIFIED}" -eq 0 ]; then
+if [ "${NEEDS_BUMP}" -gt 0 ] && [ "${OPENSSL}" -eq 0 ] && [ "${UNQUALIFIED}" -eq 0 ]; then
+  SUMMARY="${NEEDS_BUMP} of ${GO_COUNT} Go binary/binaries in ${IMAGE_REF} use the native FIPS module but were built with Go < 1.26.10."
+elif [ "${OPENSSL}" -gt 0 ] && [ "${UNQUALIFIED}" -eq 0 ] && [ "${NEEDS_BUMP}" -eq 0 ]; then
   SUMMARY="${OPENSSL} of ${GO_COUNT} Go binary/binaries in ${IMAGE_REF} were built against the OpenSSL-backed FIPS path."
-elif [ "${UNQUALIFIED}" -gt 0 ] && [ "${OPENSSL}" -eq 0 ]; then
+elif [ "${UNQUALIFIED}" -gt 0 ] && [ "${OPENSSL}" -eq 0 ] && [ "${NEEDS_BUMP}" -eq 0 ]; then
   SUMMARY="${UNQUALIFIED} of ${GO_COUNT} Go binary/binaries in ${IMAGE_REF} were built with no FIPS configuration at all."
 else
-  SUMMARY="${GO_COUNT} Go binary/binaries in ${IMAGE_REF} are not FIPS-native: ${OPENSSL} on the OpenSSL backend, ${UNQUALIFIED} with no FIPS configuration, ${NATIVE} native."
+  parts=""
+  [ "${OPENSSL}" -gt 0 ] && parts="${OPENSSL} on the OpenSSL backend"
+  [ "${UNQUALIFIED}" -gt 0 ] && parts="${parts:+${parts}, }${UNQUALIFIED} with no FIPS configuration"
+  [ "${NEEDS_BUMP}" -gt 0 ] && parts="${parts:+${parts}, }${NEEDS_BUMP} native but below go1.26.10"
+  [ "${NATIVE}" -gt 0 ] && parts="${parts:+${parts}, }${NATIVE} native"
+  SUMMARY="${GO_COUNT} Go binary/binaries in ${IMAGE_REF} are not fully FIPS-native: ${parts}."
 fi
 
 HITS_JSON=$(printf '%s' "${HITS_JSON}" | jq 'sort_by(.match)')
