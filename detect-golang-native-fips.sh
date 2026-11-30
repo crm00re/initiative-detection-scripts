@@ -70,12 +70,14 @@ emit() {
     --arg     summary  "$3" \
     --argjson hits     "$4" \
     --arg     spec     "$5" \
+    --arg     verdict  "${6:-}" \
     '{affected: $affected, summary: $summary, severity: $severity,
-      hits: $hits, implementation_spec: $spec}'
+      hits: $hits, implementation_spec: $spec}
+     + (if $verdict == "" then {} else {verdict: $verdict} end)'
 }
 
-pass() { # pass <summary>
-  emit false info "$1" '[]' ""
+pass() { # pass <summary> <verdict>
+  emit false info "$1" '[]' "" "${2:-}"
   exit 0
 }
 
@@ -88,7 +90,8 @@ pass() { # pass <summary>
 inconclusive() { # inconclusive <summary>
   jq -n --arg summary "$1" \
     '{affected: false, summary: $summary, severity: "info",
-      hits: [], implementation_spec: "", inconclusive: true}'
+      hits: [], implementation_spec: "", inconclusive: true,
+      verdict: "inconclusive"}'
   exit 0
 }
 
@@ -337,7 +340,7 @@ GO_COUNT=$(printf '%s' "${GO_BINARIES}" | grep -c . || true)
 
 if [ "${GO_COUNT}" -eq 0 ]; then
   debug "No Go binaries found in ${IMAGE_REF}."
-  pass "${IMAGE_REF} contains no Go binaries, so the golang FIPS migration does not apply to it. Nothing was learned either way about components that ship Go binaries."
+  pass "${IMAGE_REF} contains no Go binaries, so the golang FIPS migration does not apply to it. Nothing was learned either way about components that ship Go binaries." "no-go-binaries"
 fi
 
 debug "Found ${GO_COUNT} Go binary/binaries in ${IMAGE_REF}."
@@ -404,7 +407,7 @@ SPEC="Every Go binary this image ships must be built with the golang-native FIPS
 
 # ── 5. verdict ──────────────────────────────────────────────────────────────
 if [ "${NATIVE}" -eq "${GO_COUNT}" ]; then
-  pass "All ${GO_COUNT} Go binary/binaries in ${IMAGE_REF} were built with the native golang FIPS module (fips140v1.26).${DETAIL}"
+  pass "All ${GO_COUNT} Go binary/binaries in ${IMAGE_REF} were built with the native golang FIPS module (fips140v1.26).${DETAIL}" "native"
 fi
 
 if [ "${NEEDS_BUMP}" -gt 0 ] && [ "${OPENSSL}" -eq 0 ] && [ "${UNQUALIFIED}" -eq 0 ]; then
@@ -422,6 +425,15 @@ else
   SUMMARY="${GO_COUNT} Go binary/binaries in ${IMAGE_REF} are not fully FIPS-native: ${parts}."
 fi
 
+# Machine-readable verdict per image: the worker records one of these per image so
+# an item can show which of its images is native, OpenSSL-backed, unqualified, or
+# not applicable - the summary alone cannot be compared across images.
+if [ "${OPENSSL}" -gt 0 ]; then VERDICT="openssl"
+elif [ "${UNQUALIFIED}" -gt 0 ]; then VERDICT="unqualified"
+elif [ "${NEEDS_BUMP}" -gt 0 ]; then VERDICT="native-needs-bump"
+else VERDICT="mixed"
+fi
+
 HITS_JSON=$(printf '%s' "${HITS_JSON}" | jq 'sort_by(.match)')
-emit true medium "${SUMMARY}" "${HITS_JSON}" "${SPEC}"
+emit true medium "${SUMMARY}" "${HITS_JSON}" "${SPEC}" "${VERDICT}"
 exit 0

@@ -44,6 +44,15 @@ failing loudly:
   `.wh..wh..opq`), not by omitting the file, so extracting layers in order leaves
   deleted files visible and reports binaries the image no longer ships.
 
+### Machine-readable verdict (optional, image scans)
+
+Alongside `affected` and `summary`, a script may emit a short `verdict` string so
+the worker can record one per image and an initiative item can say which of its
+images is native, OpenSSL-backed, unqualified, or not applicable. The summary is
+for humans and cannot be compared across images; the verdict can. Use a small,
+stable vocabulary (`native`, `native-needs-bump`, `openssl`, `unqualified`,
+`no-go-binaries`, `inconclusive`) and keep `affected` authoritative.
+
 ## Output Contract
 
 The script must print exactly one JSON object to **stdout**. All diagnostic/progress messages should go to **stderr** (they are captured in logs but not parsed).

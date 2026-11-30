@@ -89,6 +89,7 @@ check "GOFIPS140 build is severity info" "info" "$(jq -r '.severity' <<<"${out}"
 check "GOFIPS140 build has no hits" "0" "$(jq -r '.hits | length' <<<"${out}")"
 check "native verdict names the module" "true" \
   "$(jq -r '.summary | test("native golang FIPS"; "i")' <<<"${out}")"
+check "native verdict is machine-readable" "native" "$(jq -r '.verdict' <<<"${out}")"
 
 # ── plain build: no FIPS marker either way ─────────────────────────────────
 out="$(run "oci:${WORK}/oci-plain:latest")"
@@ -100,6 +101,7 @@ check "unqualified hit says no FIPS marker" "true" \
   "$(jq -r '.hits[0].match | test("no FIPS marker")' <<<"${out}")"
 check "unqualified hit carries the go version" "true" \
   "$(jq -r '.hits[0].match | test("go1\\.[0-9]+")' <<<"${out}")"
+check "unqualified verdict is machine-readable" "unqualified" "$(jq -r '.verdict' <<<"${out}")"
 check "affected result carries an implementation_spec" "true" \
   "$(jq -r '.implementation_spec | length > 0' <<<"${out}")"
 check "implementation_spec names the real control point" "true" \
@@ -114,6 +116,7 @@ check "image without Go binaries is not affected" "false" "$(jq -r '.affected' <
 check "image without Go binaries says why" "true" \
   "$(jq -r '.summary | test("no Go binaries")' <<<"${out}")"
 check "no-Go verdict carries no hits" "0" "$(jq -r '.hits | length' <<<"${out}")"
+check "no-Go verdict is machine-readable" "no-go-binaries" "$(jq -r '.verdict' <<<"${out}")"
 
 # ── the "component|pull spec" form must be accepted ───────────────────────
 # The scan manifest stores "<component>|<pull spec>". The batch image scan
@@ -240,6 +243,7 @@ check "plain build reports the buildinfo version" "${want_ver}" "${got_ver}"
 out="$(run "oci:${WORK}/does-not-exist:latest")"
 check "unpullable image is not affected" "false" "$(jq -r '.affected' <<<"${out}")"
 check "unpullable image is marked inconclusive" "true" "$(jq -r '.inconclusive // false' <<<"${out}")"
+check "unpullable image carries an inconclusive verdict" "inconclusive" "$(jq -r '.verdict' <<<"${out}")"
 check "unpullable image says it proves nothing about compliance" "true" \
   "$(jq -r '.summary | test("not evidence that the image is compliant")' <<<"${out}")"
 
