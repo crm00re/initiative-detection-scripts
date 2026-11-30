@@ -89,6 +89,7 @@ check "GOFIPS140 build is severity info" "info" "$(jq -r '.severity' <<<"${out}"
 check "GOFIPS140 build has no hits" "0" "$(jq -r '.hits | length' <<<"${out}")"
 check "native verdict names the module" "true" \
   "$(jq -r '.summary | test("native golang FIPS"; "i")' <<<"${out}")"
+check "native verdict is machine-readable" "native" "$(jq -r '.verdict' <<<"${out}")"
 
 # ── plain build: no FIPS marker either way ─────────────────────────────────
 out="$(run "oci:${WORK}/oci-plain:latest")"
@@ -100,6 +101,7 @@ check "unqualified hit says no FIPS marker" "true" \
   "$(jq -r '.hits[0].match | test("no FIPS marker")' <<<"${out}")"
 check "unqualified hit carries the go version" "true" \
   "$(jq -r '.hits[0].match | test("go1\\.[0-9]+")' <<<"${out}")"
+check "unqualified verdict is machine-readable" "unqualified" "$(jq -r '.verdict' <<<"${out}")"
 check "affected result carries an implementation_spec" "true" \
   "$(jq -r '.implementation_spec | length > 0' <<<"${out}")"
 check "implementation_spec names the real control point" "true" \
@@ -114,6 +116,7 @@ check "image without Go binaries is not affected" "false" "$(jq -r '.affected' <
 check "image without Go binaries says why" "true" \
   "$(jq -r '.summary | test("no Go binaries")' <<<"${out}")"
 check "no-Go verdict carries no hits" "0" "$(jq -r '.hits | length' <<<"${out}")"
+check "no-Go verdict is machine-readable" "no-go-binaries" "$(jq -r '.verdict' <<<"${out}")"
 
 # ── the "component|pull spec" form must be accepted ───────────────────────
 # The scan manifest stores "<component>|<pull spec>". The batch image scan
@@ -127,9 +130,110 @@ check "the stripped reference is quoted in the summary" "true" \
 check "the component prefix does not leak into the hit file" "true" \
   "$(jq -r '.hits[0].file | startswith("component-name|") | not' <<<"${out}")"
 
+
+# build_dir_image <outdir> <layer.tar>...
+#
+# Assembles an OCI layout by hand so a fixture can describe overlay-merge
+# behaviour (whiteouts, opaque directories) that a Dockerfile cannot express
+# without a shell in the base image. No registry, no podman, no python.
+build_dir_image() {
+  local out="$1"; shift
+  mkdir -p "${out}"
+  local layers=() sizes=() d
+  for t in "$@"; do
+    d=$(sha256sum "${t}" | cut -d' ' -f1)
+    cp "${t}" "${out}/${d}"
+    layers+=("${d}")
+    sizes+=("$(wc -c < "${t}" | tr -d ' ')")
+  done
+  printf '%s' '{"architecture":"amd64","os":"linux","config":{},"rootfs":{"type":"layers","diff_ids":[]},"history":[]}' > "${out}/cfg.json"
+  local cfg; cfg=$(sha256sum "${out}/cfg.json" | cut -d' ' -f1)
+  mv "${out}/cfg.json" "${out}/${cfg}"
+  {
+    printf '{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json",'
+    printf '"config":{"mediaType":"application/vnd.docker.container.image.v1+json","size":%s,"digest":"sha256:%s"},' \
+      "$(wc -c < "${out}/${cfg}" | tr -d ' ')" "${cfg}"
+    printf '"layers":['
+    local i first=1
+    for i in "${!layers[@]}"; do
+      [ "${first}" -eq 1 ] || printf ','
+      first=0
+      printf '{"mediaType":"application/vnd.docker.image.rootfs.diff.tar","size":%s,"digest":"sha256:%s"}' \
+        "${sizes[$i]}" "${layers[$i]}"
+    done
+    printf ']}'
+  } > "${out}/manifest.json"
+}
+
+mk_layer() { # mk_layer <dir> <out.tar>
+  tar -C "$1" -cf "$2" .
+}
+
 # ── determinism: a dry run can be repeated and diffed ──────────────────────
 check "two runs of the same image are byte-identical" "same" \
   "$([ "$(run "oci:${WORK}/oci-plain:latest")" = "$(run "oci:${WORK}/oci-plain:latest")" ] && echo same || echo different)"
+
+
+# ── overlay semantics: a deleted binary is not a finding ──────────────────
+# A layer cannot delete a file, it ships a whiteout marker. Extracting layers in
+# order leaves the lower copy visible, which reports binaries an image no longer
+# ships - and inflated the hit list for exactly the products that cleaned up
+# their old tooling.
+mkdir -p "${WORK}/ov/base/usr/bin" "${WORK}/ov/wh/usr/bin" "${WORK}/ov/opq/usr/bin"
+cp "${WORK}/app-plain" "${WORK}/ov/base/usr/bin/keep-go"
+cp "${WORK}/app-native" "${WORK}/ov/base/usr/bin/gone-go"
+mk_layer "${WORK}/ov/base" "${WORK}/ov/base.tar"
+touch "${WORK}/ov/wh/usr/bin/.wh.gone-go"
+mk_layer "${WORK}/ov/wh" "${WORK}/ov/wh.tar"
+cp "${WORK}/app-native" "${WORK}/ov/opq/usr/bin/fresh-go"
+touch "${WORK}/ov/opq/usr/bin/.wh..wh..opq"
+mk_layer "${WORK}/ov/opq" "${WORK}/ov/opq.tar"
+
+build_dir_image "${WORK}/img-merged" "${WORK}/ov/base.tar"
+build_dir_image "${WORK}/img-whiteout" "${WORK}/ov/base.tar" "${WORK}/ov/wh.tar"
+build_dir_image "${WORK}/img-opaque" "${WORK}/ov/base.tar" "${WORK}/ov/opq.tar"
+
+# The layer ships one unqualified and one native binary, so the merged image has
+# two Go binaries and one hit; the whiteout image has one Go binary and one hit.
+out="$(run "dir:${WORK}/img-merged")"
+check "merged fixture counts both binaries" "true" \
+  "$(jq -r '.summary | test("1 of 2")' <<<"${out}")"
+out="$(run "dir:${WORK}/img-whiteout")"
+check "whiteout removes the deleted binary from the count" "true" \
+  "$(jq -r '.summary | test("1 of 1")' <<<"${out}")"
+check "whiteout keeps the surviving binary" "/usr/bin/keep-go" \
+  "$(jq -r '.hits[0].match | split(" ")[0]' <<<"${out}")"
+out="$(run "dir:${WORK}/img-opaque")"
+check "opaque directory drops the lower-layer binaries" "true" \
+  "$(jq -r '.affected == false and (.summary | test("native golang FIPS"))' <<<"${out}")"
+
+# ── buildinfo, not program text ───────────────────────────────────────────
+# cmd/go ships the diagnostic "cannot use GOFIPS140 with GOEXPERIMENT=boringcrypto",
+# and "go1.24" appears earlier in the file than the toolchain the binary was built
+# with. A whole-file match therefore called the Go toolchain an OpenSSL build with
+# the wrong version; the buildinfo blob is the only place these facts live.
+toolchain_go="$(go env GOROOT)/bin/go"
+if [ -x "${toolchain_go}" ]; then
+  mkdir -p "${WORK}/toolchain/usr/bin"
+  cp "${toolchain_go}" "${WORK}/toolchain/usr/bin/go"
+  mk_layer "${WORK}/toolchain" "${WORK}/toolchain.tar"
+  build_dir_image "${WORK}/img-toolchain" "${WORK}/toolchain.tar"
+  out="$(run "dir:${WORK}/img-toolchain")"
+  check "toolchain is not called an OpenSSL build" "false" \
+    "$(jq -r '.hits[0].match | test("openssl")' <<<"${out}")"
+  check "toolchain is reported as unqualified" "true" \
+    "$(jq -r '.hits[0].match | test("no FIPS marker")' <<<"${out}")"
+  want_ver="$(go version -m "${toolchain_go}" | head -1 | awk '{print $2}' | sed 's/-.*$//')"
+  got_ver="$(jq -r '.hits[0].match | capture("\\((?<v>go1[^,)]*)").v' <<<"${out}")"
+  check "toolchain hit reports the buildinfo version" "${want_ver}" "${got_ver}"
+fi
+
+# The same "first go1.x string in the file" bug could pick a dependency's version
+# for an ordinary binary. Pin it against what the toolchain recorded.
+want_ver="$(go version -m "${WORK}/app-plain" | head -1 | awk '{print $2}' | sed 's/-.*$//')"
+out="$(run "oci:${WORK}/oci-plain:latest")"
+got_ver="$(jq -r '.hits[0].match | capture("\\((?<v>go1[^,)]*)").v' <<<"${out}")"
+check "plain build reports the buildinfo version" "${want_ver}" "${got_ver}"
 
 # ── uninspectable target: explain, never claim compliance ──────────────────
 # It must also be machine-distinguishable from a real pass. Without the flag a
@@ -139,6 +243,7 @@ check "two runs of the same image are byte-identical" "same" \
 out="$(run "oci:${WORK}/does-not-exist:latest")"
 check "unpullable image is not affected" "false" "$(jq -r '.affected' <<<"${out}")"
 check "unpullable image is marked inconclusive" "true" "$(jq -r '.inconclusive // false' <<<"${out}")"
+check "unpullable image carries an inconclusive verdict" "inconclusive" "$(jq -r '.verdict' <<<"${out}")"
 check "unpullable image says it proves nothing about compliance" "true" \
   "$(jq -r '.summary | test("not evidence that the image is compliant")' <<<"${out}")"
 
