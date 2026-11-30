@@ -21,12 +21,26 @@
 #
 # HOW IT DECIDES
 #   Pull the image with skopeo, unpack the layers, and find Go binaries by the
-#   buildinfo magic they all carry ("Go buildinf:"). Then read the build
-#   settings the toolchain embedded:
-#     fips140v1.26 / GOFIPS140=v1.26.0 -> built with the native module
-#     strictfipsruntime / boringcrypto -> built against OpenSSL
+#   buildinfo magic they all carry ("Go buildinf:"). Then read the buildinfo
+#   blob the toolchain embedded - and read it there, not from the whole file:
+#     GOFIPS140=v1.26.0 / -tags=fips140v1.26 -> built with the native module
+#     GOEXPERIMENT=strictfipsruntime or
+#     GOEXPERIMENT=boringcrypto / -tags=...  -> built against OpenSSL
 #   A binary with neither marker is an unqualified build and is reported as
 #   such rather than assumed compliant.
+#
+#   Why the anchoring matters: the same strings appear in ordinary program
+#   text. cmd/go, for instance, ships the message "cannot use GOFIPS140 with
+#   GOEXPERIMENT=boringcrypto", so a whole-file grep classified the Go
+#   toolchain itself as an OpenSSL build; and "go1.24" appears earlier in that
+#   file than the "go1.26.11" the binary was built with. Settings and version
+#   are therefore read only from the buildinfo blob, which the toolchain writes
+#   and nothing else does.
+#
+#   Layer whiteouts are honoured: a layer that deletes a file (.wh.<name>) or
+#   replaces a whole directory (.wh..wh..opq) removes the lower-layer content
+#   instead of leaving it visible, so a binary that no longer ships is not
+#   reported as if it did.
 #
 #   An image with no Go binaries at all is NOT a pass: it means this detection
 #   has nothing to say about it, and it is reported separately so it never
@@ -152,6 +166,8 @@ fi
 # normal case, zstd appears on newer images, and skopeo also drops signature-*
 # and a JSON config file next to the layers. Assuming plain tar here silently
 # extracts nothing and every image then looks like it ships no Go binaries.
+layer_magic() { head -c4 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n'; }
+
 extract_layer() {
   local f="$1" magic
   # Keep the tree writable. Layers routinely ship read-only directories
@@ -159,7 +175,7 @@ extract_layer() {
   # file to one of them then fails to extract as an unprivileged user -- which
   # silently loses the very binaries this script is looking for.
   chmod -R u+rwX "${ROOTFS}" 2>/dev/null || true
-  magic=$(head -c4 "${f}" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+  magic=$(layer_magic "${f}")
   case "${magic}" in
     1f8b*)                  gzip -dc "${f}" 2>/dev/null | tar -xf - -C "${ROOTFS}" 2>/dev/null || true ;;
     28b52ffd)               command -v zstd >/dev/null 2>&1 && \
@@ -167,6 +183,74 @@ extract_layer() {
     7b*)                   : ;;  # JSON (config blob / signatures), not a layer
     *)                      tar -xf "${f}" -C "${ROOTFS}" 2>/dev/null || true ;;
   esac
+}
+
+# list_layer_members prints a layer's member paths, one per line. Needed only for
+# opaque directories, which are rare, so the second decompression is not on the
+# common path.
+list_layer_members() {
+  local f="$1" magic
+  magic=$(layer_magic "${f}")
+  case "${magic}" in
+    1f8b*)     gzip -dc "${f}" 2>/dev/null | tar -tf - 2>/dev/null ;;
+    28b52ffd)  command -v zstd >/dev/null 2>&1 && zstd -dc "${f}" 2>/dev/null | tar -tf - 2>/dev/null ;;
+    7b*)       : ;;
+    *)         tar -tf "${f}" 2>/dev/null ;;
+  esac
+}
+
+# apply_whiteouts removes the lower-layer content this layer deletes.
+#
+# Overlay semantics, not tar semantics: a layer cannot delete a file, it ships a
+# marker that hides it. Extracting every layer in order therefore leaves deleted
+# files visible in the merged tree, and a Go binary that was removed (or dropped
+# in a rebuild) would be reported as a hit for an image that no longer ships it.
+#
+#   .wh.<name>       the sibling <name> is gone
+#   .wh..wh..opq     the directory's lower-layer content is gone; only what this
+#                    layer ships survives
+#
+# Markers are applied right after their layer is extracted. For a plain whiteout
+# that is exact: the layer does not contain the file it hides. For an opaque
+# directory the layer's own entries must be kept, so the member list tells them
+# apart from the leftovers; when the list cannot be read the directory is left
+# alone and named on stderr rather than silently mis-reported.
+keep_only_layer_members() { # keep_only_layer_members <dir> <layer>
+  local dir="$1" layer="$2" members rel_dir path rel
+  members=$(mktemp) || return 1
+  if ! list_layer_members "${layer}" | sed 's|^\./||; s|/$||' > "${members}" 2>/dev/null || [ ! -s "${members}" ]; then
+    rm -f "${members}"
+    debug "opaque directory ${dir#${ROOTFS}}: cannot list this layer's members; leaving it as extracted"
+    return 0
+  fi
+  rel_dir="${dir#${ROOTFS}}"
+  rel_dir="${rel_dir#/}"
+  while IFS= read -r path; do
+    rel="${path#${ROOTFS}/}"
+    # Keep it when this layer shipped it (as the entry, or as a parent of a
+    # member): grep for an exact line or a line starting with "<rel>/".
+    if ! grep -Fq -e "${rel}" -e "${rel}/" "${members}" 2>/dev/null; then
+      rm -rf -- "${path}"
+    fi
+  done < <(find "${dir}" -mindepth 1 -maxdepth 1 ! -name '.wh.*' 2>/dev/null)
+  rm -f "${members}"
+  return 0
+}
+
+apply_whiteouts() { # apply_whiteouts <layer>
+  local layer="$1" marker dir base
+  while IFS= read -r marker; do
+    [ -n "${marker}" ] || continue
+    dir=$(dirname "${marker}")
+    base=$(basename "${marker}")
+    case "${base}" in
+      .wh..wh..opq) keep_only_layer_members "${dir}" "${layer}" ;;
+      .wh.*)        rm -rf -- "${dir}/${base#.wh.}" ;;
+      *)            ;;
+    esac
+    rm -f -- "${marker}"
+  done < <(find "${ROOTFS}" -name '.wh.*' 2>/dev/null)
+  return 0
 }
 
 layers_applied=0
@@ -177,6 +261,7 @@ if [ -f "${IMG_DIR}/manifest.json" ]; then
     [ -f "${layer}" ] || layer="${IMG_DIR}/${digest}"
     [ -f "${layer}" ] || continue
     extract_layer "${layer}"
+    apply_whiteouts "${layer}"
     layers_applied=$((layers_applied + 1))
   done < <(jq -r '(.layers // [])[] | .digest' "${IMG_DIR}/manifest.json" 2>/dev/null)
 fi
@@ -186,10 +271,63 @@ if [ "${layers_applied}" -eq 0 ]; then
   for layer in "${IMG_DIR}"/*; do
     [ -f "${layer}" ] || continue
     extract_layer "${layer}"
+    apply_whiteouts "${layer}"
   done
 fi
 
 debug "Applied ${layers_applied} layer(s)."
+
+
+# ── buildinfo ───────────────────────────────────────────────────────────────
+# Go writes one blob per binary: the 14-byte magic "\xff Go buildinf:", two
+# layout bytes, then - after a varint length prefix - the GoVersion and the
+# module/build settings as tab-separated lines:
+#
+#     go1.26.11
+#     path	cmd/go
+#     build	-tags=fips140v1.26
+#     build	GOFIPS140=v1.26.0
+#
+# Everything is read from a window that starts at the magic. Grepping the whole
+# file instead reads *program text*: cmd/go ships the diagnostic "cannot use
+# GOFIPS140 with GOEXPERIMENT=boringcrypto", so the toolchain itself was
+# classified as an OpenSSL build, and an unrelated "go1.24" string earlier in
+# the file beat the real "go1.26.11".
+buildinfo_window() { # buildinfo_window <binary>
+  local bin="$1" off
+  off=$(grep -aob -- 'Go buildinf:' "${bin}" 2>/dev/null | head -1 | cut -d: -f1)
+  [ -n "${off}" ] || return 1
+  # 256 KiB covers the dependency list of a large binary; the version and build
+  # settings are the first lines. Non-printable bytes (layout, varint lengths)
+  # become newlines so each field arrives as its own line.
+  dd if="${bin}" bs=1 skip=$((off + 14)) count=262144 2>/dev/null \
+    | tr -c '[:print:]\n\t' '\n'
+}
+
+# buildinfo_version prints the GoVersion the binary was built with, e.g.
+# go1.26.11 (a "-X" suffix such as "-X:nodwarf5" is stripped). Empty when the
+# blob cannot be read, or when it predates the settings format (Go < 1.18).
+buildinfo_version() {
+  # The field separator inside the blob is a tab, and the version is the first
+  # field that looks like one; everything after it is module metadata.
+  buildinfo_window "$1" 2>/dev/null \
+    | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^go1\.[0-9]+/) {
+               v = $i; sub(/-.*/, "", v); print v; exit } }'
+}
+
+# buildinfo_settings prints one build setting per line ("-tags=...",
+# "GOFIPS140=...", "CGO_ENABLED=..."). This is what the toolchain recorded, so
+# nothing a program merely mentions can be mistaken for a build setting.
+buildinfo_settings() {
+  buildinfo_window "$1" 2>/dev/null | awk -F'\t' '$1 == "build" && NF > 1 { print $2 }'
+}
+
+# setting_has exits 0 when a build setting with this key matches the value
+# pattern, e.g. setting_has <bin> "-tags" "fips140v1.26".
+setting_has() { # setting_has <binary> <key> <extended regex>
+  local bin="$1" key="$2" pattern="$3"
+  buildinfo_settings "${bin}" | grep -E "^${key}=" | grep -Eq -- "${pattern}" 2>/dev/null
+}
 
 # ── 3. find Go binaries ─────────────────────────────────────────────────────
 # Every Go binary carries the buildinfo blob, whose magic is "\xff Go buildinf:".
@@ -214,29 +352,25 @@ DETAIL=""
 while IFS= read -r rel; do
   [ -n "${rel}" ] || continue
   bin="${ROOTFS}${rel}"
-  go_ver=$(grep -aoE 'go1\.[0-9]+(\.[0-9]+)?' "${bin}" 2>/dev/null | head -1)
+  go_ver=$(buildinfo_version "${bin}")
   [ -n "${go_ver}" ] || go_ver="unknown go version"
 
-  # Match whole build settings, never bare substrings. A bare "fips140v1.26"
-  # appears in an OpenSSL build too - Go lays string constants out adjacently, so
-  # "fips140" from a package path sits next to a "v1.26.0" constant - which
-  # classified a real GOEXPERIMENT=strictfipsruntime binary as native. The
-  # buildinfo writes "-tags=" and "GOFIPS140=" / "GOEXPERIMENT=" prefixed values,
-  # and those are unambiguous.
+  # Decide from the recorded build settings only, and match whole keys. A bare
+  # "fips140v1.26" appears in an OpenSSL build too (Go lays string constants out
+  # adjacently), and the GOEXPERIMENT/boringcrypto pair appears in cmd/go's own
+  # error text, which is how the toolchain got classified as an OpenSSL build.
   #
   # OpenSSL is tested first: it is the one state that must never be mistaken for
   # compliant.
-  if grep -aqs -- 'GOEXPERIMENT=strictfipsruntime' "${bin}" 2>/dev/null ||
-     grep -aqs -- '-tags=strictfipsruntime' "${bin}" 2>/dev/null ||
-     grep -aqs -- 'GOEXPERIMENT=boringcrypto' "${bin}" 2>/dev/null ||
-     grep -aqs -- '-tags=boringcrypto' "${bin}" 2>/dev/null; then
+  if setting_has "${bin}" 'GOEXPERIMENT' 'strictfipsruntime|boringcrypto' ||
+     setting_has "${bin}" '-tags' 'strictfipsruntime|boringcrypto'; then
     state="openssl"
     OPENSSL=$((OPENSSL + 1))
     add_hit "${rel} (${go_ver}, openssl backend)" \
       "This binary was built against the OpenSSL-backed FIPS path (GOEXPERIMENT=strictfipsruntime or boringcrypto) rather than the native golang module. libopenssl is a runtime dependency of this image as a result." \
       "Build with Go >= 1.26.10 using GOFIPS140=v1.26.0 and GODEBUG=fips140=auto.  Remove any CGO_ENABLED=1 / strictfipsruntime / boringcrypto opt-in.  If this component is ART-managed, raise a request to the build group maintainer; if it is Konflux-built or uses its own pipeline, update the Dockerfile or build config directly.  Ensure the go.mod 'go' directive is >= 1.26."
-  elif grep -aqs -- '-tags=fips140v1.26' "${bin}" 2>/dev/null ||
-       grep -aqs -- 'GOFIPS140=v1.26' "${bin}" 2>/dev/null; then
+  elif setting_has "${bin}" 'GOFIPS140' 'v1\.26' ||
+       setting_has "${bin}" '-tags' 'fips140v1\.26'; then
     state="native"
     NATIVE=$((NATIVE + 1))
     # Go version floor: >= 1.26.10 is required for CNSA 2.0 compliance.
