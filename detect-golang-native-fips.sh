@@ -46,6 +46,9 @@
 #   has nothing to say about it, and it is reported separately so it never
 #   silently inflates the compliant count.
 #
+# Every step that reads image content is bounded: a symlink to a stream or a
+# pathological file must not consume the per-image budget silently.
+#
 # Emits the JSON contract documented in AGENTS.md. Always exits 0: the worker
 # drops an image (counts it as clean) when the script fails or prints invalid
 # JSON, which would hide exactly what this is looking for.
@@ -335,7 +338,18 @@ setting_has() { # setting_has <binary> <key> <extended regex>
 # ── 3. find Go binaries ─────────────────────────────────────────────────────
 # Every Go binary carries the buildinfo blob, whose magic is "\xff Go buildinf:".
 # Matching the printable part avoids depending on binary-safe grep quirks.
-GO_BINARIES=$(grep -rlas -- 'Go buildinf:' "${ROOTFS}" 2>/dev/null | sed "s|^${ROOTFS}||" | sort)
+#
+# Scan regular files explicitly instead of `grep -r`: images routinely ship
+# symlinks to a stream (nginx's /var/log/nginx/access.log -> /dev/stdout is the
+# common one), and a recursive grep that follows such a symlink opens a pipe with
+# no writer and blocks forever. One real run sat on a single nginx image for over
+# nine minutes at exactly that grep, holding a whole chunk of the scan, until the
+# per-image timeout killed it. `find -type f` never follows a symlink and skips
+# FIFOs, sockets and device nodes; the size floor skips the many tiny files
+# (certificates, configs) that cannot be a Go binary and only cost syscalls.
+GO_BINARIES=$(find "${ROOTFS}" -type f -size +512k -print0 2>/dev/null \
+  | xargs -0 -r timeout 60 grep -als -- 'Go buildinf:' 2>/dev/null \
+  | sed "s|^${ROOTFS}||" | sort)
 GO_COUNT=$(printf '%s' "${GO_BINARIES}" | grep -c . || true)
 
 if [ "${GO_COUNT}" -eq 0 ]; then

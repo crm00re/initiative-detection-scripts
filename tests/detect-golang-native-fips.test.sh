@@ -235,6 +235,24 @@ out="$(run "oci:${WORK}/oci-plain:latest")"
 got_ver="$(jq -r '.hits[0].match | capture("\\((?<v>go1[^,)]*)").v' <<<"${out}")"
 check "plain build reports the buildinfo version" "${want_ver}" "${got_ver}"
 
+# ── a symlink to a stream must not hang the scan ───────────────────────────
+# Images ship symlinks to a stream (nginx: /var/log/nginx/access.log ->
+# /dev/stdout). A recursive grep that follows that symlink opens a pipe with no
+# writer and blocks forever; one real run sat on a single nginx image for 9+
+# minutes at exactly that grep and stalled a whole chunk of the scan.
+mkdir -p "${WORK}/stream/usr/bin" "${WORK}/stream/var/log/nginx"
+cp "${WORK}/app-plain" "${WORK}/stream/usr/bin/app"
+ln -sf /dev/stdout "${WORK}/stream/var/log/nginx/access.log"
+mk_layer "${WORK}/stream" "${WORK}/stream.tar"
+build_dir_image "${WORK}/img-stream" "${WORK}/stream.tar"
+stream_start=$(date +%s)
+out="$(run "dir:${WORK}/img-stream")"
+stream_elapsed=$(( $(date +%s) - stream_start ))
+check "a symlink to a stream does not hang the scan" "true" \
+  "$([ "${stream_elapsed}" -lt 20 ] && echo true || echo false)"
+check "the binary beside the symlink is still found" "true" \
+  "$(jq -r '.affected' <<<"${out}")"
+
 # ── uninspectable target: explain, never claim compliance ──────────────────
 # It must also be machine-distinguishable from a real pass. Without the flag a
 # failed scan is stored as affected=false and, in one aggregation path, even the
